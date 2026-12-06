@@ -3,6 +3,7 @@ package page
 import (
 	"encoding/base64"
 	"errors"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -333,6 +334,8 @@ func TestValidate(t *testing.T) {
 		{"both anchors", testRequest{Limit: 5, After: &key, Before: &key}, true},
 		{"last before", testRequest{Limit: 5, Before: &key, Last: true}, true},
 		{"relative boundary", testRequest{Limit: 1, After: &key, Skip: MaxSkipPages}, false},
+		{"page overflow", testRequest{Limit: 5, Page: math.MaxInt}, true},
+		{"page boundary", testRequest{Limit: 5, Page: MaxPage}, false},
 		{"absolute boundary", testRequest{Limit: MaxLimit, Skip: MaxOffset, Sort: "any"}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -349,5 +352,38 @@ func TestBuildEncodingError(t *testing.T) {
 	_, err := Build([]int{1, 2}, req, Unknown, func(int) func() { return func() {} })
 	if err == nil || !strings.Contains(err.Error(), "unsupported type") {
 		t.Fatalf("Build = %v, want anchor encoding error", err)
+	}
+}
+
+func TestBuildTokensAlwaysParse(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		req   testRequest
+		total Total
+	}{
+		{"next beyond MaxPage", testRequest{Limit: 2, Sort: idSort, Page: MaxPage}, Unknown},
+		{"huge exact total", testRequest{Limit: 2, Sort: idSort, Page: 1}, Total{Rows: math.MaxInt64}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := Build([]int{1, 2, 3}, tt.req, tt.total, func(row int) int { return row })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.req.Page == MaxPage && res.Next != "" {
+				t.Fatalf("Next = %q at MaxPage, want empty", res.Next)
+			}
+			tokens := []string{res.Next, res.Prev}
+			for _, l := range res.Links {
+				tokens = append(tokens, l.Token)
+			}
+			for _, tok := range tokens {
+				if tok == "" {
+					continue
+				}
+				if _, err := ParseToken[testSort, int](tok); err != nil {
+					t.Fatalf("Build emitted token ParseToken rejects: %v", err)
+				}
+			}
+		})
 	}
 }

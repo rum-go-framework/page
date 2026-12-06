@@ -22,6 +22,8 @@ const (
 	MaxSkipPages = 5
 	// MaxOffset limits the row offset of an absolute jump to protect the store.
 	MaxOffset = 100_000
+	// MaxPage bounds page numbers so that page arithmetic cannot overflow.
+	MaxPage = 1_000_000_000
 )
 
 // ErrInvalid identifies invalid client input.
@@ -74,8 +76,8 @@ func (r Request[S, K]) Validate() error {
 	if r.Limit < 1 || r.Limit > MaxLimit {
 		return fmt.Errorf("%w: limit must be between 1 and %d", ErrInvalid, MaxLimit)
 	}
-	if r.Page < 0 {
-		return fmt.Errorf("%w: page must be nonnegative", ErrInvalid)
+	if r.Page < 0 || r.Page > MaxPage {
+		return fmt.Errorf("%w: page must be between 0 and %d", ErrInvalid, MaxPage)
 	}
 	if r.After != nil && r.Before != nil {
 		return fmt.Errorf("%w: after and before are mutually exclusive", ErrInvalid)
@@ -114,7 +116,8 @@ func (t Total) lastPage(limit int) int {
 	if t.Rows == 0 {
 		return 1
 	}
-	return int((t.Rows-1)/int64(limit) + 1)
+	// Compare in int64 so the conversion is safe on 32-bit platforms.
+	return int(min((t.Rows-1)/int64(limit)+1, MaxPage))
 }
 
 // Link is a numbered page or a gap in the navigation window.
@@ -164,6 +167,9 @@ func Build[T any, S ~string, K any](rows []T, req Request[S, K], total Total, ke
 		hasPrev, hasNext = more, true
 	default:
 		hasPrev, hasNext = req.After != nil || req.Skip > 0, more
+	}
+	if result.Page >= MaxPage {
+		hasNext = false // a token for the next page would fail ParseToken
 	}
 	if req.Reversed() {
 		rows = slices.Clone(rows)

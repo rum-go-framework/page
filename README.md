@@ -118,7 +118,7 @@ separately. `Build` can fail while encoding a navigation token.
 
 If you construct a request yourself, call `req.Validate()` before
 `FetchLimit`, `Token`, or `Build`. Validation requires a limit from 1 to 100,
-a nonnegative page and an in-range skip. `After` and `Before` are mutually
+a page from 0 to `page.MaxPage` and an in-range skip. `After` and `Before` are mutually
 exclusive, and `Last` excludes anchors and skips. Validate the sort against
 your listing's allowlist yourself. `req.Token()` encodes without validating,
 and `ParseToken[S, K](token)` checks the token format and request bounds without
