@@ -1,197 +1,158 @@
 # page
 
-REST, GraphQL Relay, and gRPC AIP-158 adapters all build the same typed
-`Request[S, K]` and pass it to the store. Pagination uses keyset (seek) queries
-underneath. The module parses inputs and builds navigation tokens and results.
-It never runs queries.
+`page` turns REST, GraphQL Relay, and gRPC pagination inputs into typed keyset requests and builds navigation tokens from fetched rows. Use it for ordered listings with next and previous cursors or numbered links. If you need a component that runs queries or maintains a snapshot across requests, the store must provide that separately.
 
-## Choosing a style
+## Install
 
-**Numbered pages** (`1 … 48 49 50 … 445`) suit catalogs, search results people
-compare or return to, and back-office tables. Users already know how to navigate
-them and can use page numbers as landmarks.
-
-- The first page reads from the start of the index. The last page reads in
-  reverse order, with a limit equal to the remainder of the exact count divided
-  by the page size. A zero remainder uses a full page for a nonempty listing.
-  This puts the last page on the same boundary as counting forward from page 1.
-- Nearby pages seek from an edge of the current page and may skip a bounded
-  number of rows after the anchor. Only a typed-in absolute page number uses an
-  offset from the start of the listing, capped at `MaxOffset` rows.
-- The window needs an exact total to show the last-page link. Without one it
-  shows page 1, nearby pages through the current page, and the next page and a
-  trailing gap when another page exists.
-
-**Cursors** (`Next` and `Prev`) suit infinite scroll, feeds, APIs, exports, and
-listings that change often. A cursor resumes from the last row seen in the
-direction of travel and needs no total. Both styles use the same `Request`.
-A cursor client simply ignores `Result.Page` and `Result.Links`.
-
-## Why keyset, not OFFSET
-
-PostgreSQL reads and discards every row skipped by `OFFSET`, so deep pages get
-slower. Inserts or deletes ahead of an offset shift the remaining rows and can
-make consecutive pages repeat or skip rows.
-
-A keyset query seeks from the last row seen using its sort value and unique
-tie-breaker. Page numbers can drift under concurrent writes. Walking forward
-with an exclusive anchor and unchanged sort keys avoids duplicates and omissions
-caused by shifts before the anchor. A forward walk can see new rows that sort
-after its current anchor.
-
-## Counting
-
-PostgreSQL must scan the matching rows or index entries for `COUNT(*)`. Counting
-is optional. Pass `page.Unknown` when the listing needs no count, or
-`page.Total{Rows: n}` for an exact count. Apply the same filters and authorization
-as in the page query.
-
-For a display like `1000+`, stop counting at 1000 with a limited subquery.
-Set `Capped` when the count reaches 1000 to report a lower bound.
-
-```sql
-SELECT count(*) FROM (
-    SELECT 1 FROM products WHERE catalog_id = $1 LIMIT 1000
-) AS counted;
+```sh
+go get github.com/rum-go-framework/page
 ```
 
-Only an exact `Total` produces a dedicated last-page link. An explicit last-page
-request with `Unknown` or a capped total returns the trailing rows with an unknown
-page number. With an exact total it returns the numbered last page.
+## Example
 
-## Store side
-
-Use a sort column and a unique `NOT NULL` tie-breaker, both ordered in the same
-direction. Back them with an index on `(sort_col, id)`. Nullable sort columns
-are unsupported.
-
-For a validated request, pass `req.FetchLimit(total)` as `LIMIT` and `req.Skip`
-as `OFFSET`. Apply `req.Anchor()` as an exclusive tuple bound when it is present.
-Use `>` and ascending order when `req.Ascending()` is true, or `<` and descending
-order otherwise. `Ascending()` accounts for backward requests and last-page
-requests as well as display order.
-
-For one sort, the four PostgreSQL query shapes are below. `$1` is the catalog
-filter, `$2` is the fetch limit, `$3` is the row skip, and `$4` and `$5` are the
-anchor's sort value and ID.
-
-```sql
-SELECT sort_col, id FROM products WHERE catalog_id = $1
-ORDER BY sort_col ASC, id ASC LIMIT $2 OFFSET $3;
-
-SELECT sort_col, id FROM products WHERE catalog_id = $1
-ORDER BY sort_col DESC, id DESC LIMIT $2 OFFSET $3;
-
-SELECT sort_col, id FROM products
-WHERE catalog_id = $1 AND (sort_col, id) > ($4, $5)
-ORDER BY sort_col ASC, id ASC LIMIT $2 OFFSET $3;
-
-SELECT sort_col, id FROM products
-WHERE catalog_id = $1 AND (sort_col, id) < ($4, $5)
-ORDER BY sort_col DESC, id DESC LIMIT $2 OFFSET $3;
-```
-
-The companion `sqlc-gen-paginate` plugin generates these query shapes (work in
-progress).
-
-Pass the rows in query order to `Build`. For ordinary fetches, `FetchLimit`
-requests one extra row so `Build` can detect whether there are more rows. `Build`
-returns `Items` in display order, along with the available navigation.
+This REST-style example lists products by unique ID and uses the returned cursor to fetch the second page. The in-memory store applies the same order, anchor, offset, and limit as a database query.
 
 ```go
-type ProductKey struct {
-    SortValue int64
-    ID        int64
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/url"
+	"slices"
+
+	"github.com/rum-go-framework/page"
+)
+
+type product struct {
+	ID   int
+	Name string
 }
 
-type Product struct {
-    Rank int64
-    ID   int64
+func listProducts(query url.Values, catalog []product) (page.Result[product], error) {
+	req, err := page.FromQuery[string, int](query, page.Sorts[string]{"id"})
+	if err != nil {
+		return page.Result[product]{}, err
+	}
+
+	rows := slices.Clone(catalog) // The catalog is already sorted by ID.
+	ascending := req.Ascending()
+	if !ascending {
+		slices.Reverse(rows)
+	}
+	if anchor := req.Anchor(); anchor != nil {
+		rows = slices.DeleteFunc(rows, func(row product) bool {
+			if ascending {
+				return row.ID <= *anchor
+			}
+			return row.ID >= *anchor
+		})
+	}
+	rows = rows[min(req.Skip, len(rows)):]
+	rows = rows[:min(req.FetchLimit(page.Unknown), len(rows))]
+	return page.Build(rows, req, page.Unknown, func(row product) int { return row.ID })
 }
 
-func buildProducts(rows []Product, req page.Request[string, ProductKey], total page.Total) (page.Result[Product], error) {
-    return page.Build(rows, req, total, func(p Product) ProductKey {
-        return ProductKey{SortValue: p.Rank, ID: p.ID}
-    })
-}
-```
-
-## Where it belongs (DDD)
-
-Pagination belongs in the application read side. Keep it out of the domain
-model and leave domain repositories unpaginated. The query service port accepts
-`Request[S, K]` and returns read DTOs in `Result[T]`. Define `S` (sort) and `K`
-(key) as application types and convert them to database types in the adapter.
-
-## Transports
-
-`Sorts[S]` lists the allowed sort values. Its first entry is the default, with
-ascending order by default. A missing or zero size starts a new listing at
-`DefaultLimit`. A negative size is invalid and a positive size above `MaxLimit`
-is clamped. With a cursor, an omitted size keeps the token's size. An explicit
-size change clears the page number.
-
-| Transport | Entry point | Inputs |
-| --- | --- | --- |
-| REST | `FromQuery` | `limit`, `sort`, `order` (`asc` or `desc`), `cursor`, `page` (1-based), `last` (boolean). A cursor excludes `page` and `last`. |
-| GraphQL Relay | `FromRelay` | `RelayArgs[S]` has `First`, `Last`, `After`, `Before`, `Sort`, and `Desc`. Send `Next` in `after` and `Prev` in `before`. |
-| gRPC AIP-158 | `FromToken` | `page_token`, `page_size` (`int32`), and `order_by` (one sort field with an optional `asc` or `desc`). Return `Next` as `next_page_token`. |
-
-Invalid inputs wrap `ErrInvalid`. Map it to HTTP 400 or gRPC `INVALID_ARGUMENT`.
-For example, the REST handler can parse the request before calling the store.
-
-```go
-func readPage(w http.ResponseWriter, r *http.Request) (page.Request[string, ProductKey], bool) {
-    req, err := page.FromQuery[string, ProductKey](r.URL.Query(), page.Sorts[string]{"rank"})
-    if errors.Is(err, page.ErrInvalid) {
-        http.Error(w, "invalid pagination", http.StatusBadRequest)
-        return req, false
-    }
-    if err != nil {
-        http.Error(w, "pagination failed", http.StatusInternalServerError)
-        return req, false
-    }
-    return req, true
-}
-```
-
-## Rendering the window
-
-Render the entries of `Result.Links` in order. A gap or current page has an empty
-`Token`. A numbered link sends its `Token` as the REST `cursor` parameter. Keep
-any listing filters in the link URL.
-
-```go
-for _, link := range result.Links {
-    switch {
-    case link.Gap:
-        fmt.Fprint(w, "… ")
-    case link.Current:
-        fmt.Fprintf(w, `<strong aria-current="page">%d</strong> `, link.Page)
-    default:
-        query := r.URL.Query()
-        query.Del("page")
-        query.Del("last")
-        query.Set("cursor", link.Token)
-        fmt.Fprintf(w, `<a href="?%s">%d</a> `, html.EscapeString(query.Encode()), link.Page)
-    }
+func main() {
+	catalog := []product{{1, "Mug"}, {2, "Plate"}, {3, "Bowl"}}
+	first, err := listProducts(url.Values{"limit": {"2"}}, catalog)
+	if err != nil {
+		log.Fatal(err)
+	}
+	second, err := listProducts(url.Values{"cursor": {first.Next}}, catalog)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(first.Items)
+	fmt.Println(second.Items)
+	// Output:
+	// [{1 Mug} {2 Plate}]
+	// [{3 Bowl}]
 }
 ```
 
-## Tokens
+## Parse client input
 
-Treat tokens as opaque. They contain unsigned base64url JSON. Tampering can
-select another page of data the caller can already list. Enforce authorization
-in every query and keep authorization decisions out of tokens. Changing the
-sort or order while supplying a cursor is an error. Start again from page 1
-without the cursor when changing either.
+The three adapters return a validated `Request[S, K]`. `S` is a string type for
+the sort name, and `K` is the cursor key type. Supply a nonempty `Sorts[S]`
+allowlist with the default sort first. New requests default to ascending order
+and page 1. An omitted or zero size uses `DefaultLimit` (50) for a new request
+and keeps the size stored in a cursor. Negative sizes are invalid, and positive
+sizes above `MaxLimit` (100) are clamped.
 
-## Limits
+| Adapter | Inputs and navigation |
+| --- | --- |
+| `FromQuery[S, K](v url.Values, sorts Sorts[S])` | Accepts `limit`, `sort`, case-insensitive `order=asc` or `order=desc`, `cursor`, 1-based `page`, and boolean `last`. A nonempty cursor excludes both the `page` and `last` parameters, even `last=false`. A true `last` excludes a nonzero offset. |
+| `FromRelay[S, K](a RelayArgs[S], sorts Sorts[S])` | `RelayArgs[S]` has optional `First, Last *int`, `After, Before *string`, `Sort *S`, and `Desc *bool`. Supply at most one size and one cursor. Send `Next` as `After` and `Prev` as `Before`. Anchored cursors must match the direction of the argument. `Last` without `Before` requests the tail and cannot be combined with a forward anchor. |
+| `FromToken[S, K](pageToken string, pageSize int32, orderBy string, sorts Sorts[S])` | Accepts a gRPC page token, page size, and a single sort field with optional lowercase `asc` or `desc`. A bare field specifies ascending order. Return `Next` as `next_page_token`. |
 
-| Constant | Value | Meaning |
-| --- | ---: | --- |
-| `DefaultLimit` | 50 | Default rows per page |
-| `MaxLimit` | 100 | Maximum rows per page |
-| `WindowRadius` | 2 | Nearby pages on either side of the current page |
-| `MaxSkipPages` | 5 | Maximum pages' worth of rows skipped after an anchor |
-| `MaxOffset` | 100,000 | Maximum row offset for an absolute jump |
+On continuation, omitted sort and order inherit the cursor's settings.
+Explicit settings must match, and the token's sort must still be allowed.
+Changing the effective size resets `Page` to zero, keeps the anchor and row
+skip, and revalidates the skip against the new size.
+
+Use `errors.Is(err, page.ErrInvalid)` for invalid input and map it to HTTP 400
+or gRPC `INVALID_ARGUMENT`. Handle store errors and errors from `Build`
+separately. `Build` can fail while encoding a navigation token.
+
+## Fetch and build
+
+1. Select the store order from `req.Sort`. For a nonunique sort value, add a
+   unique tie-breaker such as a product ID to both the key and the order.
+   With PostgreSQL, use non-null columns and index the sort columns in that
+   order, for example `(rank, id)`.
+2. Order both columns using `req.Ascending()` and apply `req.Anchor()` as an
+   exclusive tuple bound when present. Use `>` for ascending fetches and `<`
+   for descending fetches. `req.Reversed()` is true for a backward anchor or a
+   last-page request, which flips the fetch direction relative to `req.Desc`.
+3. Apply `req.Skip` as a row offset after the anchor filter, then fetch up to
+   `req.FetchLimit(total)` rows. Ordinary requests fetch one extra row so
+   `Build` can detect more results. A REST request for an absolute page uses
+   `(page - 1) * limit` rows of offset, up to `MaxOffset` (100,000). Anchored
+   requests can skip at most `MaxSkipPages * req.Limit` rows, where
+   `MaxSkipPages` is 5.
+4. Call `Build(rows, req, total, keyOf)` with the rows in fetch order and the
+   same total used for `FetchLimit`. The `keyOf` callback returns the full
+   cursor key, which must round-trip through JSON. `Build` trims the lookahead
+   row and restores display order.
+
+If you construct a request yourself, call `req.Validate()` before
+`FetchLimit`, `Token`, or `Build`. Validation requires a limit from 1 to 100,
+a nonnegative page and an in-range skip. `After` and `Before` are mutually
+exclusive, and `Last` excludes anchors and skips. Validate the sort against
+your listing's allowlist yourself. `req.Token()` encodes without validating,
+and `ParseToken[S, K](token)` checks the token format and request bounds without
+checking an allowlist.
+
+The package uses synchronous functions with no resources to close. Pass the
+request context to your store. `Items` may share the fetched slice's backing
+array, and a request's anchor is a pointer. Keep shared inputs read-only or
+synchronize access when using them from multiple goroutines.
+
+## Counting and navigation
+
+- Pass `page.Unknown` to skip counting, `page.Total{Rows: n}` for an exact count,
+  or `page.Total{Rows: n, Capped: true}` for a lower bound such as `1000+`.
+  Use the same filters and authorization for the count and the fetch.
+- An exact total gives numbered navigation a dedicated last-page link when the
+  last page is a separate destination. An exact last-page fetch reads in
+  reverse and uses the final page's remainder, a full page for a nonzero
+  multiple of the page size, or zero rows for an empty listing. This aligns
+  the last page with a forward walk. With an unknown or capped total, a tail
+  request returns the trailing rows and the adapters leave the page number
+  unknown.
+- For cursor navigation, send back the nonempty `Result.Next` or `Result.Prev`
+  token. For numbered navigation, render `Result.Links` in order. The
+  `WindowRadius` is 2. Without an exact total, the window shows at most one
+  page ahead, followed by a gap if a next page exists. `Link.Current` and
+  `Link.Gap` have empty tokens. If `Result.Page` is zero, `Links` is nil.
+  An empty fetch returns an empty `Items` slice and no navigation tokens.
+
+## Anti-patterns
+
+| Avoid | Do this |
+| --- | --- |
+| Fetch only `req.Limit` rows or use display order for backward fetches. | Use `req.FetchLimit(total)` and `req.Ascending()`. Keep the lookahead row and fetch order until `Build` runs. |
+| Use an inclusive bound or anchor on a nonunique value alone. | Use an exclusive bound on the same unique key that determines row order to avoid repeats and omissions at the boundary. |
+| Keep a cursor when switching sort, direction, or filters, or leave `page` or `last` on a REST cursor link. | Start a new listing when the sort, direction, or filters change. On a cursor link, preserve the original filters, clear `page` and `last`, and pass the token as `cursor`. |
+| Trust a token for authorization or assume a walk is a snapshot. | Treat tokens as opaque in clients. They contain unsigned base64url JSON, so enforce authorization on every fetch. Concurrent writes can move page boundaries, and a forward walk can see new rows beyond its anchor. |
